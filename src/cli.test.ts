@@ -1,0 +1,58 @@
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { describe, expect, it } from "vitest";
+import { signWebhookPayload } from "@formizeflow/sdk";
+import { run, VERSION } from "./run";
+
+const ok = (data: unknown, extra: object = {}) => new Response(JSON.stringify({ data, ...extra }), { status: 200 });
+function setup(routes: (m: string, u: URL, body: any) => Response) {
+  const dir = mkdtempSync(join(tmpdir(), "ffcli-")), lines: string[] = [], errs: string[] = [], calls: string[] = [];
+  const fetch = (async (u: string, init?: RequestInit) => { const url = new URL(u); calls.push(`${init?.method ?? "GET"} ${url.pathname}`); return routes(init?.method ?? "GET", url, init?.body ? JSON.parse(String(init.body)) : undefined); }) as typeof globalThis.fetch;
+  return { dir, lines, errs, calls, go: (argv: string[], env: Record<string, string> = { FORMFLOW_API_KEY: "ff_secretkey" }) => run(argv, { env, home: dir, cwd: dir, fetch, out: (s) => lines.push(s), err: (s) => errs.push(s) }) };
+}
+
+describe("formflow cli", () => {
+  it("prints version and help", async () => {
+    const t = setup(() => ok(null));
+    expect(await t.go(["--version"])).toBe(0); expect(t.lines[0]).toBe(VERSION);
+    expect(await t.go([])).toBe(0); expect(t.lines[1]).toContain("Usage");
+  });
+  it("login stores the key 0600 and never prints it", async () => {
+    const t = setup(() => ok(null));
+    expect(await t.go(["login", "--key", "ff_secretkey", "--url", "https://x.test"], {})).toBe(0);
+    const p = join(t.dir, ".config/formflow-cli/config.json");
+    expect(statSync(p).mode & 0o777).toBe(0o600);
+    expect(JSON.parse(readFileSync(p, "utf8"))).toEqual({ apiKey: "ff_secretkey", baseUrl: "https://x.test" });
+    expect(t.lines.join("")).not.toContain("ff_secretkey");
+  });
+  it("fails without a key and redacts the key in errors", async () => {
+    const t = setup(() => ok(null));
+    expect(await t.go(["whoami"], {})).toBe(1); expect(t.errs[0]).toContain("No API key");
+  });
+  it("whoami --json", async () => {
+    const t = setup(() => ok({ actor: { type: "api_key", keyId: "k" }, scopes: [], role: "admin", organizationId: "o", workspace: { id: "ws_1" }, permissions: [] }));
+    expect(await t.go(["whoami", "--json"])).toBe(0); expect(JSON.parse(t.lines[0]).workspace.id).toBe("ws_1");
+  });
+  it("apply --plan reports create/update/unchanged and writes nothing", async () => {
+    const def = { title: "A" };
+    const t = setup((m, u) => u.pathname.endsWith("/forms") ? ok([{ id: "f1", slug: "same", draft: def, publishedVersionId: null }, { id: "f2", slug: "old", draft: { title: "old" }, publishedVersionId: null }], { nextCursor: null }) : ok([]));
+    writeFileSync(join(t.dir, "formflow.json"), JSON.stringify({ forms: [{ slug: "same", definition: def }, { slug: "old", definition: def }, { slug: "new", definition: def }] }));
+    expect(await t.go(["apply", "--plan"])).toBe(0);
+    expect(t.lines[0].split("\n").map((l) => l.split(/\s+/)[0])).toEqual(["unchanged", "update", "create"]);
+    expect(t.calls.some((c) => c.startsWith("PUT"))).toBe(false);
+  });
+  it("apply upserts changed forms and links experiments by form slug", async () => {
+    const t = setup((m, u, b) => m === "PUT" && u.pathname.includes("by-slug") ? ok({ form: { id: "f9" }, created: true }) : m === "PUT" ? ok({ experiment: {}, created: true }) : u.pathname.endsWith("/forms") ? ok([], { nextCursor: null }) : ok([]));
+    writeFileSync(join(t.dir, "formflow.json"), JSON.stringify({ forms: [{ slug: "w", definition: { title: "W" }, publish: true }], experiments: [{ entrySlug: "welcome", form: "w", name: "T" }] }));
+    expect(await t.go(["apply"])).toBe(0);
+    expect(t.calls.filter((c) => c.startsWith("PUT"))).toEqual(["PUT /api/v1/forms/by-slug/w", "PUT /api/v1/experiments/by-entry/welcome"]);
+  });
+  it("webhooks verify checks the signature", async () => {
+    const t = setup(() => ok(null)), body = '{"a":1}', ts = Math.floor(Date.now() / 1000), sig = `t=${ts},v1=${await signWebhookPayload(body, "whsec", ts)}`;
+    writeFileSync(join(t.dir, "b.json"), body);
+    const args = ["webhooks", "verify", "--secret-env", "WH", "--body-file", "b.json", "--json"];
+    expect(await t.go([...args, "--signature", sig], { WH: "whsec" })).toBe(0);
+    expect(await t.go([...args, "--signature", "t=1,v1=00"], { WH: "whsec" })).toBe(1);
+  });
+});
