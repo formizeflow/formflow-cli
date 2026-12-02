@@ -1,6 +1,6 @@
 {
   "name": "@formizeflow/cli",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "FormFlow command line: forms, config as code (apply), experiments, exports, API keys and webhook verification.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/formizeflow/formflow-cli.git" },

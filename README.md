@@ -19,7 +19,8 @@ Config: `FORMFLOW_API_KEY` and `FORMFLOW_URL` (default `https://formize.net`), o
 | `forms pull <id> [file]` | Save the draft definition to a file |
 | `forms push <file>` | Upsert by slug (`PUT /forms/by-slug`); the file is a definition or `{slug, name, definition, publish}` |
 | `forms publish <id> [--force]` | Publish the draft |
-| `apply [file\|folder] [--plan]` | Config as code from a JSON or YAML file, or a folder of them; prints create/update/unchanged, `--plan` stops there |
+| `apply [file\|folder] [--plan]` | Config as code (themes, destinations, forms, experiments) from a JSON or YAML file, or a folder of them; prints create/update/unchanged, `--plan` stops there |
+| `diff [file\|folder]` | What `apply` would change, plus keys the API would silently strip (`POST /validate`); exits 1 if any |
 | `experiments ls`, `experiments results <id>` | Experiments and their results |
 | `submissions export <formId> [--format csv\|json] [--out file]` | Export responses |
 | `keys create --name N --scopes a,b [--workspace ws_]` | Create an API key |
@@ -33,8 +34,14 @@ Every command takes `--json`; `--help` and `--version` work anywhere.
 
 ```json
 {
+  "themes": [
+    { "name": "Brand", "file": "themes/brand.json" }
+  ],
+  "destinations": [
+    { "kind": "posthog", "name": "Product analytics", "credentials": { "apiKey": "phc_..." } }
+  ],
   "forms": [
-    { "slug": "welcome", "file": "forms/welcome.json", "publish": true },
+    { "slug": "welcome", "file": "forms/welcome.json", "theme": "Brand", "publish": true },
     { "slug": "nps", "name": "NPS", "definition": { "title": "NPS", "sections": [] } }
   ],
   "experiments": [
@@ -43,11 +50,11 @@ Every command takes `--json`; `--help` and `--version` work anywhere.
 }
 ```
 
-Forms apply first (`PUT /forms/by-slug`), then experiments (`PUT /experiments/by-entry`); an experiment's `form` is a slug from the file or an existing form (or use `formId`). Re-running with no changes does nothing.
+Themes apply first (matched by name), then destinations (kind + name; credentials are sent on create and update but never compared), then forms (`PUT /forms/by-slug`; `theme` is a theme name or `thm_` id, linked as `definition.themeId`), then experiments (`PUT /experiments/by-entry`); an experiment's `form` is a slug from the file or an existing form (or use `formId`). Re-running with no changes does nothing.
 
 ### YAML and folders
 
-`apply deploy/formflow` reads every `*.json`, `*.yaml` and `*.yml` in the folder (not recursive, sorted by name). Each file is a manifest as above, or one form or one experiment, with the same fields as `PUT /forms/by-slug` and `PUT /experiments/by-entry`:
+`apply deploy/formflow` reads every `*.json`, `*.yaml` and `*.yml` in the folder (not recursive, sorted by name). Each file is a manifest as above, or one form or one experiment, with the same fields as `PUT /forms/by-slug` and `PUT /experiments/by-entry` (`kind: theme` and `kind: destination` also work):
 
 ```yaml
 # deploy/formflow/welcome.yaml

@@ -72,4 +72,13 @@ describe("formflow cli", () => {
     expect(await t.go(["apply", "empty"])).toBe(1); expect(t.errs[0]).toContain("No .json");
     expect(await t.go(["apply", "bad"])).toBe(1); expect(t.errs[1]).toContain('kind "form"');
   });
+  it("apply creates themes first and links forms to them by name; diff reports stripped keys without writing", async () => {
+    const t = setup((m, u, b) => m === "POST" && u.pathname.endsWith("/themes") ? ok({ id: "thm_1", name: "Brand" }) : m === "POST" && u.pathname.endsWith("/validate") ? ok({ valid: true, issues: [], unknownKeys: ["settings.foo"] }) : m === "PUT" ? ok({ form: { id: "f9" }, created: true }) : u.pathname.endsWith("/forms") ? ok([], { nextCursor: null }) : ok([]));
+    writeFileSync(join(t.dir, "formflow.json"), JSON.stringify({ themes: [{ name: "Brand", definition: { colors: { primary: "#000", background: "#fff", text: "#111" } } }], forms: [{ slug: "w", theme: "Brand", definition: { title: "W" } }] }));
+    expect(await t.go(["diff"])).toBe(1);
+    expect(t.lines.join("\n")).toContain("would be stripped: settings.foo");
+    expect(t.calls.some((c) => c.startsWith("PUT") || c === "POST /api/v1/themes")).toBe(false);
+    expect(await t.go(["apply"])).toBe(0);
+    expect(t.calls.filter((c) => c === "POST /api/v1/themes" || c.startsWith("PUT"))).toEqual(["POST /api/v1/themes", "PUT /api/v1/forms/by-slug/w"]);
+  });
 });

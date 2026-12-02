@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.2.0";
+export const VERSION = "0.3.0";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
@@ -19,7 +19,8 @@ Usage: formflow <command> [options]   (add --json for machine output)
   login [--key K] [--url U]       store credentials in ~/.config/formflow-cli/config.json
   whoami
   forms ls | get <id|slug> | pull <id> [file] | push <file> | publish <id> [--force]
-  apply [file|folder] [--plan]    forms and experiments as code (JSON or YAML)
+  apply [file|folder] [--plan]    themes, destinations, forms and experiments as code (JSON or YAML)
+  diff [file|folder]              what apply would change, and keys the API would silently strip
   experiments ls | results <id>
   submissions export <formId> [--format csv|json] [--out file]
   keys create --name N --scopes a,b [--workspace ws_]
@@ -76,8 +77,8 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
       }
     };
 
-    // apply takes a path, not a subcommand
-    switch (cmd === "apply" ? "apply" : `${cmd} ${sub ?? ""}`.trim()) {
+    // apply and diff take a path, not a subcommand
+    switch (cmd === "apply" ? "apply" : cmd === "diff" ? "diff" : `${cmd} ${sub ?? ""}`.trim()) {
       case "whoami": { const m = await ff.account.me(); show(m, `${m.workspace.name ?? m.workspace.id} (${m.workspace.id})\nrole ${m.role}, ${m.actor.type}\nserver ${baseUrl}`); return 0; }
       case "forms ls": { const r: Form[] = []; for await (const x of ff.forms.listAll()) r.push(x); show(r.map(({ id, slug, name, status }) => ({ id, slug, name, status })), r.map((x) => `${x.id}  ${x.slug}  ${x.status}  ${x.name}`).join("\n")); return 0; }
       case "forms get": { const x = await findForm(rest[0] ?? ""); show(x, `${x.id}  ${x.slug}  ${x.status}  ${x.name}\nrevision ${x.draftRevision}, fields ${JSON.stringify(x.draft).length} bytes`); return 0; }
@@ -96,6 +97,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
       case "forms publish": { const r = await ff.forms.publish(rest[0] ?? "", { force: !!f.force }); show(r, `${r.unchanged ? "unchanged" : "published"} version ${r.version.version}${r.warnings.length ? `, ${r.warnings.length} warnings` : ""}`); return 0; }
 
       case "apply": return await apply(ff, { file: sub ?? "formflow.json", load: (p) => loadSpec(resolve(cwd, p)), plan: !!f.plan, json, readJson, cwd, show, out });
+      case "diff": return await diff(ff, { file: sub ?? "formflow.json", load: (p) => loadSpec(resolve(cwd, p)), plan: true, json, readJson, cwd, show, out });
 
       case "experiments ls": { const r = await ff.experiments.list(); show(r, r.map((x) => `${x.id}  ${x.status}  ${x.entrySlug ?? "-"}  ${x.name}`).join("\n")); return 0; }
       case "experiments results": { show(await ff.experiments.results(rest[0] ?? "")); return 0; }
@@ -146,7 +148,16 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
   }
 }
 
-type Spec = { forms?: { slug: string; name?: string; definition?: unknown; file?: string; publish?: boolean; force?: boolean }[]; experiments?: ({ entrySlug: string; form?: string; formId?: string } & Partial<ExperimentInput>)[] };
+type Spec = {
+  forms?: { slug: string; name?: string; definition?: unknown; file?: string; publish?: boolean; force?: boolean; /** theme name or thm_ id, linked as definition.themeId */ theme?: string }[];
+  experiments?: ({ entrySlug: string; form?: string; formId?: string } & Partial<ExperimentInput>)[];
+  themes?: { name: string; definition?: unknown; file?: string }[];
+  destinations?: { kind: string; name: string; credentials?: Record<string, string>; config?: Record<string, unknown>; enabled?: boolean }[];
+};
+
+/** True when every key of `want` is present in `have` with an equal value (objects recursively): the server fills defaults, so a plain equality would never settle. */
+const covers = (have: unknown, want: unknown): boolean =>
+  want && typeof want === "object" && !Array.isArray(want) ? !!have && typeof have === "object" && Object.entries(want).every(([k, v]) => covers((have as Record<string, unknown>)[k], v)) : stable(have) === stable(want);
 
 /** One JSON or YAML file (by extension; anything not .yaml/.yml is JSON). */
 export function readDoc(path: string): any {
@@ -154,36 +165,70 @@ export function readDoc(path: string): any {
   return /^\.ya?ml$/i.test(extname(path)) ? parseYaml(text) : JSON.parse(text);
 }
 
-/** A manifest file, or a folder of them: every *.json, *.yaml, *.yml (not recursive, sorted). A file is a manifest ({forms, experiments}), a single form ({kind:"form", slug, ...}) or a single experiment ({kind:"experiment", entrySlug, ...}). */
+/** A manifest file, or a folder of them: every *.json, *.yaml, *.yml (not recursive, sorted). A file is a manifest ({forms, experiments, themes, destinations}) or one resource with a `kind` (form, experiment, theme, destination). */
 export function loadSpec(path: string): Spec {
   if (!statSync(path).isDirectory()) return readDoc(path);
   const files = readdirSync(path).filter((n) => /\.(json|ya?ml)$/i.test(n)).sort();
   if (!files.length) throw new Error(`No .json, .yaml or .yml files in ${path}`);
-  const spec: Spec = { forms: [], experiments: [] };
+  const spec: Spec = { forms: [], experiments: [], themes: [], destinations: [] };
   for (const n of files) {
     const { kind, ...doc } = readDoc(join(path, n)) ?? {};
     if (kind === "form") spec.forms!.push(doc as never);
     else if (kind === "experiment") spec.experiments!.push(doc as never);
-    else if (kind === undefined && (doc.forms || doc.experiments)) { spec.forms!.push(...(doc.forms ?? [])); spec.experiments!.push(...(doc.experiments ?? [])); }
-    else throw new Error(`${n}: expected kind "form" or "experiment", or a forms/experiments manifest`);
+    else if (kind === "theme") spec.themes!.push(doc as never);
+    else if (kind === "destination") spec.destinations!.push(doc as never);
+    else if (kind === undefined && (doc.forms || doc.experiments || doc.themes || doc.destinations)) { for (const key of ["forms", "experiments", "themes", "destinations"] as const) spec[key]!.push(...(doc[key] ?? [])); }
+    else throw new Error(`${n}: expected kind "form", "experiment", "theme" or "destination", or a manifest of forms, experiments, themes and destinations`);
   }
   return spec;
 }
 
-async function apply(ff: FormFlowClient, o: { file: string; load: (p: string) => Spec; plan: boolean; json: boolean; readJson: (p: string) => any; cwd: string; show: (d: unknown, t?: string) => void; out: (s: string) => void }): Promise<number> {
+type Step = { kind: string; key: string; action: "create" | "update" | "unchanged"; run: () => Promise<void>; check?: { kind: "form" | "theme" | "experiment"; definition: unknown } };
+type Ctx = { file: string; load: (p: string) => Spec; plan: boolean; json: boolean; readJson: (p: string) => any; cwd: string; show: (d: unknown, t?: string) => void; out: (s: string) => void };
+
+async function buildSteps(ff: FormFlowClient, o: Ctx): Promise<Step[]> {
   const spec = o.load(o.file);
-  const ids = new Map<string, string>(), steps: { kind: string; key: string; action: "create" | "update" | "unchanged"; run: () => Promise<void> }[] = [];
+  const ids = new Map<string, string>(), themeIds = new Map<string, string>(), steps: Step[] = [];
   const existing = new Map<string, Form>();
   for await (const x of ff.forms.listAll()) existing.set(x.slug, x);
 
+  const needThemes = !!spec.themes?.length || (spec.forms ?? []).some((f) => f.theme);
+  const savedThemes = needThemes ? await ff.themes.list() : [];
+  for (const t of savedThemes) themeIds.set(t.name, t.id);
+  for (const st of spec.themes ?? []) {
+    const definition = st.definition ?? (st.file ? o.readJson(st.file) : undefined);
+    if (!st.name || !definition) throw new Error(`Theme entry needs name and definition or file (${st.name ?? "?"})`);
+    const cur = savedThemes.find((t) => t.name === st.name && !t.builtIn);
+    steps.push({ kind: "theme", key: st.name, action: !cur ? "create" : covers(cur.definition, definition) ? "unchanged" : "update", check: { kind: "theme", definition }, run: async () => {
+      const r = cur ? await ff.themes.update(cur.id, { definition: definition as never }) : await ff.themes.create({ name: st.name, definition: definition as never });
+      themeIds.set(st.name, r.id);
+    } });
+  }
+  const dests = spec.destinations?.length ? (await ff.destinations.list()).destinations ?? [] : [];
+  for (const sd of spec.destinations ?? []) {
+    const cur = dests.find((x) => x.kind === sd.kind && x.name === sd.name);
+    const same = cur && covers(cur.config, sd.config ?? {}) && (sd.enabled === undefined || cur.enabled === sd.enabled);
+    steps.push({ kind: "destination", key: `${sd.kind}/${sd.name}`, action: !cur ? "create" : same ? "unchanged" : "update", run: async () => {
+      const { kind, ...rest } = sd;
+      if (cur) await ff.destinations.update(cur.id, rest as never); else await ff.destinations.create({ kind: kind as never, credentials: {}, ...rest } as never);
+    } });
+  }
+
   for (const sf of spec.forms ?? []) {
-    const definition = sf.definition ?? (sf.file ? o.readJson(sf.file) : undefined);
+    let definition = sf.definition ?? (sf.file ? o.readJson(sf.file) : undefined);
     if (!sf.slug || !definition) throw new Error(`Form entry needs slug and definition or file (${sf.slug ?? "?"})`);
     const cur = existing.get(sf.slug);
     if (cur) ids.set(sf.slug, cur.id);
-    const same = cur && stable(cur.draft) === stable(definition) && (!sf.publish || cur.publishedVersionId);
-    steps.push({ kind: "form", key: sf.slug, action: !cur ? "create" : same ? "unchanged" : "update", run: async () => {
-      const r = await ff.forms.upsertBySlug(sf.slug, { definition: definition as never, name: sf.name, publish: sf.publish, force: sf.force });
+    const themeKnown = !sf.theme || /^thm_/.test(sf.theme) || themeIds.has(sf.theme);
+    if (sf.theme && themeKnown) definition = { ...(definition as object), themeId: /^thm_/.test(sf.theme) ? sf.theme : themeIds.get(sf.theme) };
+    const same = themeKnown && cur && stable(cur.draft) === stable(definition) && (!sf.publish || cur.publishedVersionId);
+    steps.push({ kind: "form", key: sf.slug, action: !cur ? "create" : same ? "unchanged" : "update", check: { kind: "form", definition }, run: async () => {
+      let def = definition;
+      if (sf.theme && !/^thm_/.test(sf.theme)) { // a theme created earlier in this run
+        const tid = themeIds.get(sf.theme); if (!tid) throw new Error(`Form ${sf.slug}: theme "${sf.theme}" not found`);
+        def = { ...(definition as object), themeId: tid };
+      }
+      const r = await ff.forms.upsertBySlug(sf.slug, { definition: def as never, name: sf.name, publish: sf.publish, force: sf.force });
       ids.set(sf.slug, r.form.id);
     } });
   }
@@ -191,16 +236,34 @@ async function apply(ff: FormFlowClient, o: { file: string; load: (p: string) =>
   for (const se of spec.experiments ?? []) {
     const { entrySlug, form, formId, ...body } = se, cur = exps.get(entrySlug);
     const same = cur && Object.entries(body).every(([k, v]) => stable((cur as never as Record<string, unknown>)[k]) === stable(v));
-    steps.push({ kind: "experiment", key: entrySlug, action: !cur ? "create" : same ? "unchanged" : "update", run: async () => {
+    steps.push({ kind: "experiment", key: entrySlug, action: !cur ? "create" : same ? "unchanged" : "update", check: { kind: "experiment", definition: { name: entrySlug, ...body } }, run: async () => {
       const fid = formId ?? (form ? ids.get(form) : undefined) ?? cur?.formId;
       if (!fid && !cur) throw new Error(`Experiment ${entrySlug} needs form (a slug listed above or already existing) or formId`);
       await ff.experiments.upsertByEntry(entrySlug, { name: entrySlug, ...body, formId: fid });
     } });
   }
-  const line = (s: { kind: string; key: string; action: string }) => `${s.action.padEnd(9)} ${s.kind} ${s.key}`;
+  return steps;
+}
+
+const line = (s: { kind: string; key: string; action: string }) => `${s.action.padEnd(9)} ${s.kind} ${s.key}`;
+
+async function apply(ff: FormFlowClient, o: Ctx): Promise<number> {
+  const steps = await buildSteps(ff, o);
   if (o.plan) { o.show({ plan: steps.map(({ kind, key, action }) => ({ kind, key, action })) }, steps.map(line).join("\n") || "Nothing to do"); return 0; }
   if (!o.json) o.out(steps.map(line).join("\n"));
   for (const s of steps) if (s.action !== "unchanged") await s.run();
   o.show({ applied: steps.map(({ kind, key, action }) => ({ kind, key, action })) }, `Applied ${steps.filter((s) => s.action !== "unchanged").length} change(s)`);
   return 0;
+}
+
+/** What apply would change, and per resource the keys the API would silently strip (asked of the server, which owns the schema). Exit 1 when something would be stripped or is invalid. */
+async function diff(ff: FormFlowClient, o: Ctx): Promise<number> {
+  const steps = await buildSteps(ff, o), rows: { kind: string; key: string; action: string; stripped: string[]; issues: string[] }[] = [];
+  for (const s of steps) {
+    const v = s.check && s.action !== "unchanged" ? await ff.validate(s.check.kind, s.check.definition) : undefined;
+    rows.push({ kind: s.kind, key: s.key, action: s.action, stripped: v?.unknownKeys ?? [], issues: (v?.issues ?? []).map((i) => `${i.path}: ${i.message}`) });
+  }
+  const text = rows.map((r) => [line(r), ...(r.stripped.length ? [`          would be stripped: ${r.stripped.join(", ")}`] : []), ...r.issues.map((i) => `          invalid: ${i}`)].join("\n")).join("\n") || "Nothing to do";
+  o.show({ diff: rows }, text);
+  return rows.some((r) => r.stripped.length || r.issues.length) ? 1 : 0;
 }
