@@ -1,10 +1,11 @@
 import { parseArgs } from "node:util";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
+import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.1.0";
+export const VERSION = "0.2.0";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
@@ -18,7 +19,7 @@ Usage: formflow <command> [options]   (add --json for machine output)
   login [--key K] [--url U]       store credentials in ~/.config/formflow-cli/config.json
   whoami
   forms ls | get <id|slug> | pull <id> [file] | push <file> | publish <id> [--force]
-  apply [formflow.json] [--plan]  forms and experiments as code
+  apply [file|folder] [--plan]    forms and experiments as code (JSON or YAML)
   experiments ls | results <id>
   submissions export <formId> [--format csv|json] [--out file]
   keys create --name N --scopes a,b [--workspace ws_]
@@ -47,7 +48,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
   if (f.help || !cmd || cmd === "help") { out(HELP); return 0; }
   const json = !!f.json;
   const show = (data: unknown, text?: string) => out(json || text === undefined ? JSON.stringify(data, null, 2) : text);
-  const readJson = (p: string) => JSON.parse(readFileSync(resolve(cwd, p), "utf8"));
+  const readJson = (p: string) => readDoc(resolve(cwd, p));
   const saved = (): Partial<Cfg> => { try { return JSON.parse(readFileSync(cfgPath, "utf8")); } catch { return {}; } };
 
   try {
@@ -75,7 +76,8 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
       }
     };
 
-    switch (`${cmd} ${sub ?? ""}`.trim()) {
+    // apply takes a path, not a subcommand
+    switch (cmd === "apply" ? "apply" : `${cmd} ${sub ?? ""}`.trim()) {
       case "whoami": { const m = await ff.account.me(); show(m, `${m.workspace.name ?? m.workspace.id} (${m.workspace.id})\nrole ${m.role}, ${m.actor.type}\nserver ${baseUrl}`); return 0; }
       case "forms ls": { const r: Form[] = []; for await (const x of ff.forms.listAll()) r.push(x); show(r.map(({ id, slug, name, status }) => ({ id, slug, name, status })), r.map((x) => `${x.id}  ${x.slug}  ${x.status}  ${x.name}`).join("\n")); return 0; }
       case "forms get": { const x = await findForm(rest[0] ?? ""); show(x, `${x.id}  ${x.slug}  ${x.status}  ${x.name}\nrevision ${x.draftRevision}, fields ${JSON.stringify(x.draft).length} bytes`); return 0; }
@@ -93,7 +95,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
       }
       case "forms publish": { const r = await ff.forms.publish(rest[0] ?? "", { force: !!f.force }); show(r, `${r.unchanged ? "unchanged" : "published"} version ${r.version.version}${r.warnings.length ? `, ${r.warnings.length} warnings` : ""}`); return 0; }
 
-      case "apply": return await apply(ff, { file: sub ?? "formflow.json", plan: !!f.plan, json, readJson, cwd, show, out });
+      case "apply": return await apply(ff, { file: sub ?? "formflow.json", load: (p) => loadSpec(resolve(cwd, p)), plan: !!f.plan, json, readJson, cwd, show, out });
 
       case "experiments ls": { const r = await ff.experiments.list(); show(r, r.map((x) => `${x.id}  ${x.status}  ${x.entrySlug ?? "-"}  ${x.name}`).join("\n")); return 0; }
       case "experiments results": { show(await ff.experiments.results(rest[0] ?? "")); return 0; }
@@ -146,8 +148,30 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
 
 type Spec = { forms?: { slug: string; name?: string; definition?: unknown; file?: string; publish?: boolean; force?: boolean }[]; experiments?: ({ entrySlug: string; form?: string; formId?: string } & Partial<ExperimentInput>)[] };
 
-async function apply(ff: FormFlowClient, o: { file: string; plan: boolean; json: boolean; readJson: (p: string) => any; cwd: string; show: (d: unknown, t?: string) => void; out: (s: string) => void }): Promise<number> {
-  const spec: Spec = o.readJson(o.file);
+/** One JSON or YAML file (by extension; anything not .yaml/.yml is JSON). */
+export function readDoc(path: string): any {
+  const text = readFileSync(path, "utf8");
+  return /^\.ya?ml$/i.test(extname(path)) ? parseYaml(text) : JSON.parse(text);
+}
+
+/** A manifest file, or a folder of them: every *.json, *.yaml, *.yml (not recursive, sorted). A file is a manifest ({forms, experiments}), a single form ({kind:"form", slug, ...}) or a single experiment ({kind:"experiment", entrySlug, ...}). */
+export function loadSpec(path: string): Spec {
+  if (!statSync(path).isDirectory()) return readDoc(path);
+  const files = readdirSync(path).filter((n) => /\.(json|ya?ml)$/i.test(n)).sort();
+  if (!files.length) throw new Error(`No .json, .yaml or .yml files in ${path}`);
+  const spec: Spec = { forms: [], experiments: [] };
+  for (const n of files) {
+    const { kind, ...doc } = readDoc(join(path, n)) ?? {};
+    if (kind === "form") spec.forms!.push(doc as never);
+    else if (kind === "experiment") spec.experiments!.push(doc as never);
+    else if (kind === undefined && (doc.forms || doc.experiments)) { spec.forms!.push(...(doc.forms ?? [])); spec.experiments!.push(...(doc.experiments ?? [])); }
+    else throw new Error(`${n}: expected kind "form" or "experiment", or a forms/experiments manifest`);
+  }
+  return spec;
+}
+
+async function apply(ff: FormFlowClient, o: { file: string; load: (p: string) => Spec; plan: boolean; json: boolean; readJson: (p: string) => any; cwd: string; show: (d: unknown, t?: string) => void; out: (s: string) => void }): Promise<number> {
+  const spec = o.load(o.file);
   const ids = new Map<string, string>(), steps: { kind: string; key: string; action: "create" | "update" | "unchanged"; run: () => Promise<void> }[] = [];
   const existing = new Map<string, Form>();
   for await (const x of ff.forms.listAll()) existing.set(x.slug, x);

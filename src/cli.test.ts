@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
@@ -54,5 +54,22 @@ describe("formflow cli", () => {
     const args = ["webhooks", "verify", "--secret-env", "WH", "--body-file", "b.json", "--json"];
     expect(await t.go([...args, "--signature", sig], { WH: "whsec" })).toBe(0);
     expect(await t.go([...args, "--signature", "t=1,v1=00"], { WH: "whsec" })).toBe(1);
+  });
+  it("apply reads a folder of YAML and JSON files: single forms, single experiments and manifests", async () => {
+    const t = setup((m, u) => m === "PUT" && u.pathname.includes("by-slug") ? ok({ form: { id: "f9" }, created: true }) : m === "PUT" ? ok({ experiment: {}, created: true }) : u.pathname.endsWith("/forms") ? ok([], { nextCursor: null }) : ok([]));
+    const d = join(t.dir, "deploy"); mkdirSync(d);
+    writeFileSync(join(d, "a-test.yaml"), "kind: experiment\nentrySlug: welcome\nform: w\nname: T\n");
+    writeFileSync(join(d, "b-form.yml"), "kind: form\nslug: w\npublish: true\ndefinition:\n  title: W\n");
+    writeFileSync(join(d, "c.json"), JSON.stringify({ forms: [{ slug: "x", definition: { title: "X" } }] }));
+    writeFileSync(join(d, "notes.txt"), "ignored");
+    expect(await t.go(["apply", "deploy"])).toBe(0);
+    expect(t.calls.filter((c) => c.startsWith("PUT"))).toEqual(["PUT /api/v1/forms/by-slug/w", "PUT /api/v1/forms/by-slug/x", "PUT /api/v1/experiments/by-entry/welcome"]);
+  });
+  it("apply rejects a folder file without a kind and an empty folder", async () => {
+    const t = setup(() => ok([], { nextCursor: null }));
+    mkdirSync(join(t.dir, "empty")); mkdirSync(join(t.dir, "bad"));
+    writeFileSync(join(t.dir, "bad", "x.yaml"), "slug: nope\n");
+    expect(await t.go(["apply", "empty"])).toBe(1); expect(t.errs[0]).toContain("No .json");
+    expect(await t.go(["apply", "bad"])).toBe(1); expect(t.errs[1]).toContain('kind "form"');
   });
 });
