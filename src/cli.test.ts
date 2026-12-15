@@ -65,6 +65,14 @@ describe("formflow cli", () => {
     expect(await t.go(["apply", "deploy"])).toBe(0);
     expect(t.calls.filter((c) => c.startsWith("PUT"))).toEqual(["PUT /api/v1/forms/by-slug/w", "PUT /api/v1/forms/by-slug/x", "PUT /api/v1/experiments/by-entry/welcome"]);
   });
+  it("apply ignores a top-level $schema key in experiment files", async () => {
+    let sent: any;
+    const t = setup((m, u, b) => { if (m === "PUT") sent = b; return m === "PUT" ? ok({ experiment: {}, created: true }) : u.pathname.endsWith("/forms") ? ok([{ id: "f1", slug: "w" }], { nextCursor: null }) : ok([]); });
+    const d = join(t.dir, "exp"); mkdirSync(d);
+    writeFileSync(join(d, "a.json"), JSON.stringify({ $schema: "https://formize.net/schemas/experiment.json", kind: "experiment", entrySlug: "welcome", formId: "f1", name: "T" }));
+    const code = await t.go(["apply", "exp"]); expect(t.errs).toEqual([]); expect(code).toBe(0);
+    expect(sent).toBeDefined(); expect(sent.$schema).toBeUndefined();
+  });
   it("apply rejects a folder file without a kind and an empty folder", async () => {
     const t = setup(() => ok([], { nextCursor: null }));
     mkdirSync(join(t.dir, "empty")); mkdirSync(join(t.dir, "bad"));
@@ -95,6 +103,20 @@ describe("formflow cli", () => {
     expect(t.calls.some((c) => c.startsWith("PUT") || c.startsWith("PATCH"))).toBe(false);
     expect(await t.go(["experiments", "apply", "-f", "good.json"])).toBe(0);
     expect(t.calls.filter((c) => c.startsWith("PUT") || c.startsWith("PATCH"))).toEqual(["PUT /api/v1/experiments/by-entry/welcome", "PATCH /api/v1/experiments/exp_1"]);
+  });
+});
+
+describe("experiments as code: stop and ramp state", () => {
+  it("apply stops a running test and updates a running test's ramp through the runtime route", async () => {
+    const exp = { id: "exp_1", formId: "f1", entrySlug: "welcome", status: "running", variants: [], config: { traffic: 10, ramp: [] } };
+    const t = setup((m, u) => m === "PATCH" ? ok({ ...exp, status: "stopped" }) : u.pathname.endsWith("/forms") ? ok([{ id: "f1", slug: "w" }], { nextCursor: null }) : ok([exp]));
+    writeFileSync(join(t.dir, "stop.json"), JSON.stringify({ experiments: [{ entrySlug: "welcome", form: "w", status: "stopped", config: { traffic: 10, ramp: [] } }] }));
+    writeFileSync(join(t.dir, "ramp.json"), JSON.stringify({ experiments: [{ entrySlug: "welcome", form: "w", config: { traffic: 10, ramp: [{ at: "+0d", traffic: 10 }, { at: "+2d", traffic: 50 }] } }] }));
+    expect(await t.go(["experiments", "apply", "-f", "ramp.json"])).toBe(0);
+    expect(t.calls.filter((c) => c.startsWith("PATCH"))).toEqual(["PATCH /api/v1/experiments/exp_1"]);
+    expect(t.lines[0]).toContain("runtime");
+    expect(await t.go(["experiments", "apply", "-f", "stop.json"])).toBe(0);
+    expect(t.calls.filter((c) => c.startsWith("PATCH"))).toHaveLength(2);
   });
 });
 

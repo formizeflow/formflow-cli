@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.4.0";
+export const VERSION = "0.4.1";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
@@ -170,7 +170,9 @@ const covers = (have: unknown, want: unknown): boolean =>
 /** One JSON or YAML file (by extension; anything not .yaml/.yml is JSON). */
 export function readDoc(path: string): any {
   const text = readFileSync(path, "utf8");
-  return /^\.ya?ml$/i.test(extname(path)) ? parseYaml(text) : JSON.parse(text);
+  const doc = /^\.ya?ml$/i.test(extname(path)) ? parseYaml(text) : JSON.parse(text);
+  if (doc && typeof doc === "object" && !Array.isArray(doc)) delete doc.$schema; // editors: "$schema": "https://formize.net/schemas/experiment.json"
+  return doc;
 }
 
 /** A manifest file, or a folder of them: every *.json, *.yaml, *.yml (not recursive, sorted). A file is a manifest ({forms, experiments, themes, destinations}) or one resource with a `kind` (form, experiment, theme, destination). */
@@ -330,7 +332,13 @@ async function experimentsAsCode(ff: FormFlowClient, o: { file: string; load: (p
       let e = cur;
       if (action === "runtime" && e) e = await ff.experiments.runtime(e.id, { traffic: (body.config as { traffic?: number })?.traffic, ramp: (body.config as { ramp?: never[] })?.ramp });
       else if (action !== "unchanged") e = (await ff.experiments.upsertByEntry(entrySlug, { name: entrySlug, ...body, formId: fid } as never)).experiment;
-      if (e && want === "running" && e.status === "draft") await ff.experiments.start(e.id);
+      if (e && want === "running" && e.status === "draft") {
+        // an AI-approved version without previews cannot start: say so per test and exit 1 instead of aborting the other tests
+        try { await ff.experiments.start(e.id); } catch (x) {
+          if ((x as { code?: string }).code !== "previews_pending") throw x;
+          bad = true; lines.push(`          blocked: previews_pending: ${(x as Error).message} Run \`formflow experiments previews ${e.id}\`, then apply again.`);
+        }
+      }
       if (e && want === "stopped" && e.status === "running") await ff.experiments.stop(e.id);
     }
   }
