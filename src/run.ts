@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.3.0";
+export const VERSION = "0.4.0";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
@@ -21,7 +21,10 @@ Usage: formflow <command> [options]   (add --json for machine output)
   forms ls | get <id|slug> | pull <id> [file] | push <file> | publish <id> [--force]
   apply [file|folder] [--plan]    themes, destinations, forms and experiments as code (JSON or YAML)
   diff [file|folder]              what apply would change, and keys the API would silently strip
-  experiments ls | results <id>
+  experiments ls | results <id> | previews <id>
+  experiments plan|apply [--check] -f <file|folder>
+                                  tests as code: status (draft|running|stopped), traffic and ramp; plan shows each arm's resolved
+                                  definition; --check only verifies every arm's patch still applies (exit 1 if not)
   submissions export <formId> [--format csv|json] [--out file]
   keys create --name N --scopes a,b [--workspace ws_]
   decide --entry E --uid U [--sig S]
@@ -30,6 +33,9 @@ Usage: formflow <command> [options]   (add --json for machine output)
 
 Env: FORMFLOW_API_KEY, FORMFLOW_URL (default ${DEFAULT_URL}).`;
 
+/** A manifest ramp step written relatively ("+2d") is stored as afterMs; compare in the stored form so an unchanged ramp is not re-sent. */
+const UNIT: Record<string, number> = { m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+export const normRamp = (r: unknown): unknown => Array.isArray(r) ? r.map((s) => { const m = s && typeof s === "object" && typeof (s as { at?: unknown }).at === "string" ? /^\+(\d+)([mhdw])$/.exec((s as { at: string }).at) : null; if (!m) return s; const { at: _at, ...rest } = s as Record<string, unknown>; return { ...rest, afterMs: Number(m[1]) * UNIT[m[2]] }; }) : r;
 const stable = (v: unknown): string => JSON.stringify(v, (_, x) => x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x);
 
 export async function run(argv: string[], d: Deps = {}): Promise<number> {
@@ -39,7 +45,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
   let a;
   try {
     a = parseArgs({ args: argv, allowPositionals: true, strict: false, options: {
-      json: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" }, plan: { type: "boolean" }, force: { type: "boolean" },
+      json: { type: "boolean" }, help: { type: "boolean", short: "h" }, version: { type: "boolean", short: "v" }, plan: { type: "boolean" }, check: { type: "boolean" }, file: { type: "string", short: "f" }, force: { type: "boolean" },
       key: { type: "string" }, url: { type: "string" }, format: { type: "string" }, out: { type: "string" }, name: { type: "string" }, scopes: { type: "string" },
       workspace: { type: "string" }, entry: { type: "string" }, uid: { type: "string" }, sig: { type: "string" }, "secret-env": { type: "string" }, signature: { type: "string" }, "body-file": { type: "string" },
     } });
@@ -100,6 +106,8 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
       case "diff": return await diff(ff, { file: sub ?? "formflow.json", load: (p) => loadSpec(resolve(cwd, p)), plan: true, json, readJson, cwd, show, out });
 
       case "experiments ls": { const r = await ff.experiments.list(); show(r, r.map((x) => `${x.id}  ${x.status}  ${x.entrySlug ?? "-"}  ${x.name}`).join("\n")); return 0; }
+      case "experiments plan": case "experiments apply": return await experimentsAsCode(ff, { file: (f.file as string) ?? rest[0] ?? "formflow.json", load: (p) => loadSpec(resolve(cwd, p)), apply: sub === "apply" && !f.check, check: !!f.check, json, show, out });
+      case "experiments previews": { const r = await ff.experiments.previews(rest[0] ?? ""); show(r, r.previews.map((x) => `${x.variantId}  ${x.sectionId ?? "-"}  ${x.viewport}  ${x.url}`).join("\n")); return 0; }
       case "experiments results": { show(await ff.experiments.results(rest[0] ?? "")); return 0; }
 
       case "submissions export": {
@@ -150,7 +158,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
 
 type Spec = {
   forms?: { slug: string; name?: string; definition?: unknown; file?: string; publish?: boolean; force?: boolean; /** theme name or thm_ id, linked as definition.themeId */ theme?: string }[];
-  experiments?: ({ entrySlug: string; form?: string; formId?: string } & Partial<ExperimentInput>)[];
+  experiments?: ({ entrySlug: string; form?: string; formId?: string; /** experiments plan|apply: the state to reach */ status?: "draft" | "running" | "stopped" } & Partial<ExperimentInput>)[];
   themes?: { name: string; definition?: unknown; file?: string }[];
   destinations?: { kind: string; name: string; credentials?: Record<string, string>; config?: Record<string, unknown>; enabled?: boolean }[];
 };
@@ -266,4 +274,66 @@ async function diff(ff: FormFlowClient, o: Ctx): Promise<number> {
   const text = rows.map((r) => [line(r), ...(r.stripped.length ? [`          would be stripped: ${r.stripped.join(", ")}`] : []), ...r.issues.map((i) => `          invalid: ${i}`)].join("\n")).join("\n") || "Nothing to do";
   o.show({ diff: rows }, text);
   return rows.some((r) => r.stripped.length || r.issues.length) ? 1 : 0;
+}
+
+const DESIRED = ["draft", "running", "stopped"];
+
+/** Paths (JSON pointer style) where two documents differ, objects and arrays compared key by key, at most `max`. */
+export function diffPaths(a: unknown, b: unknown, path = "", max = 30, out: string[] = []): string[] {
+  if (out.length >= max || stable(a) === stable(b)) return out;
+  const obj = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object";
+  if (!obj(a) || !obj(b) || Array.isArray(a) !== Array.isArray(b)) { out.push(path || "/"); return out; }
+  for (const k of new Set([...Object.keys(a), ...Object.keys(b)])) diffPaths(a[k], b[k], `${path}/${k}`, max, out);
+  return out;
+}
+
+/**
+ * Experiments as code. Declared per test: entrySlug, form (slug) or formId, name, variants, config (traffic, ramp, ...) and `status` (draft, running or stopped).
+ * plan prints what would change, including each arm's resolved definition (asked of the server, dry run); apply upserts and then starts or stops to match.
+ * --check writes nothing and exits 1 when an arm's definitionPatch no longer applies to the current published form.
+ */
+async function experimentsAsCode(ff: FormFlowClient, o: { file: string; load: (p: string) => Spec; apply: boolean; check: boolean; json: boolean; show: (d: unknown, t?: string) => void; out: (s: string) => void }): Promise<number> {
+  const spec = o.load(o.file), slugs = new Map<string, string>(), report: Record<string, unknown>[] = [], lines: string[] = [];
+  if (!spec.experiments?.length) throw new Error(`No experiments in ${o.file}`);
+  for await (const x of ff.forms.listAll()) slugs.set(x.slug, x.id);
+  const exps = new Map((await ff.experiments.list()).map((e) => [e.entrySlug, e]));
+  let bad = false;
+  for (const se of spec.experiments) {
+    const { entrySlug, form, formId, status, ...body } = se, cur = exps.get(entrySlug);
+    if (status !== undefined && !DESIRED.includes(status)) throw new Error(`${entrySlug}: status must be draft, running or stopped`);
+    const fid = formId ?? (form ? slugs.get(form) : undefined) ?? cur?.formId;
+    if (!fid) throw new Error(`Experiment ${entrySlug} needs form (the slug of an existing form) or formId`);
+    const variants = (body.variants ?? []).map((v) => ({ id: v.id, definitionPatch: v.definitionPatch }));
+    const res = variants.some((v) => v.definitionPatch) ? await ff.experiments.resolve({ formId: fid, variants }) : undefined;
+    const arms = (res?.variants ?? []).filter((v) => variants.find((x) => x.id === v.variantId)?.definitionPatch).map((v) => ({ variantId: v.variantId, changes: v.patchError ? [] : diffPaths(res!.base, v.definition), patchError: v.patchError, definition: v.definition }));
+    const broken = arms.filter((a) => a.patchError);
+    if (broken.length) bad = true;
+    const rc = body.config as { ramp?: unknown } | undefined;
+    if (rc?.ramp) rc.ramp = normRamp(rc.ramp); // "+2d" -> afterMs, the stored form, so an unchanged ramp compares equal (the server accepts both)
+    const same = !!cur && Object.entries(body).every(([k, v]) => covers((cur as never as Record<string, unknown>)[k], v));
+    const now = cur?.status ?? "draft", want = status ?? now;
+    // a running test may still change its traffic and ramp (not its versions): that goes through the runtime update
+    const { traffic: _t, ramp: _r, ...restCfg } = (body.config ?? {}) as Record<string, unknown>;
+    const runtimeOnly = !!cur && cur.status === "running" && !same && Object.entries({ ...body, ...(body.config && { config: restCfg }) }).every(([k, v]) => covers((cur as never as Record<string, unknown>)[k], v));
+    const action = !cur ? "create" : same ? "unchanged" : runtimeOnly ? "runtime" : "update";
+    const blocked = !!cur && cur.status !== "draft" && action === "update" ? "a started test cannot be edited; stop it and declare a new one" : want === "stopped" && now === "draft" ? "a draft cannot be stopped" : want === "draft" && now !== "draft" ? "a started test cannot go back to draft" : undefined;
+    if (blocked) bad = true;
+    const traffic = (body.config as { traffic?: number; ramp?: unknown } | undefined);
+    const cfg = (cur?.config ?? {}) as { traffic?: number; ramp?: unknown };
+    report.push({ entrySlug, action, status: { from: now, to: want }, traffic: traffic?.traffic !== undefined ? { from: cfg.traffic ?? 100, to: traffic.traffic } : undefined, ramp: traffic?.ramp !== undefined && stable(normRamp(traffic.ramp)) !== stable(normRamp(cfg.ramp ?? [])) ? { from: cfg.ramp ?? [], to: traffic.ramp } : undefined, arms: arms.map(({ variantId, changes, patchError, definition }) => ({ variantId, changes, patchError, ...(o.json ? { definition } : {}) })), blocked });
+    lines.push(`${action.padEnd(9)} experiment ${entrySlug}${want !== now ? `   status ${now} -> ${want}` : ""}`);
+    if (traffic?.traffic !== undefined && traffic.traffic !== (cfg.traffic ?? 100)) lines.push(`          traffic ${cfg.traffic ?? 100} -> ${traffic.traffic}`);
+    if (traffic?.ramp !== undefined && stable(normRamp(traffic.ramp)) !== stable(normRamp(cfg.ramp ?? []))) lines.push(`          ramp ${JSON.stringify(cfg.ramp ?? [])} -> ${JSON.stringify(traffic.ramp)}`);
+    for (const a of arms) lines.push(a.patchError ? `          arm ${a.variantId}: DOES NOT APPLY at ${a.patchError.path ?? "/"}: ${a.patchError.message}` : `          arm ${a.variantId}: ${a.changes.length ? `resolved definition differs at ${a.changes.join(", ")}` : "resolved definition equals the form"}`);
+    if (blocked) lines.push(`          blocked: ${blocked}`);
+    if (o.apply && !bad) {
+      let e = cur;
+      if (action === "runtime" && e) e = await ff.experiments.runtime(e.id, { traffic: (body.config as { traffic?: number })?.traffic, ramp: (body.config as { ramp?: never[] })?.ramp });
+      else if (action !== "unchanged") e = (await ff.experiments.upsertByEntry(entrySlug, { name: entrySlug, ...body, formId: fid } as never)).experiment;
+      if (e && want === "running" && e.status === "draft") await ff.experiments.start(e.id);
+      if (e && want === "stopped" && e.status === "running") await ff.experiments.stop(e.id);
+    }
+  }
+  o.show({ [o.apply ? "applied" : o.check ? "check" : "plan"]: report }, lines.join("\n") || "Nothing to do");
+  return bad ? 1 : 0;
 }

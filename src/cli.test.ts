@@ -81,4 +81,26 @@ describe("formflow cli", () => {
     expect(await t.go(["apply"])).toBe(0);
     expect(t.calls.filter((c) => c === "POST /api/v1/themes" || c.startsWith("PUT"))).toEqual(["POST /api/v1/themes", "PUT /api/v1/forms/by-slug/w"]);
   });
+  it("experiments plan shows each arm's resolved definition; --check fails on a patch that no longer applies; apply upserts then starts", async () => {
+    const exp = { id: "exp_1", formId: "f1", entrySlug: "welcome", status: "draft", variants: [], config: {} };
+    const t = setup((m, u, b) => u.pathname.endsWith("/experiments/resolve") ? ok({ baseVersionId: "v1", base: { title: "A" }, variants: b.variants.map((v: any) => v.id === "bad" ? { variantId: "bad", definition: { title: "A" }, patchError: { path: "/fields/[id=gone]", message: "no such field" } } : { variantId: v.id, definition: { title: "B" } }) })
+      : m === "PUT" ? ok({ experiment: exp, created: false }) : m === "PATCH" ? ok({ ...exp, status: "running" }) : u.pathname.endsWith("/forms") ? ok([{ id: "f1", slug: "w" }], { nextCursor: null }) : ok([exp]));
+    const variants = (id: string) => [{ id: "control", name: "O", weight: 50 }, { id, name: "V", weight: 50, definitionPatch: { title: "B" } }];
+    writeFileSync(join(t.dir, "good.json"), JSON.stringify({ experiments: [{ entrySlug: "welcome", form: "w", name: "T", status: "running", variants: variants("b"), config: { traffic: 10 } }] }));
+    writeFileSync(join(t.dir, "bad.json"), JSON.stringify({ experiments: [{ entrySlug: "welcome", form: "w", name: "T", variants: variants("bad") }] }));
+    expect(await t.go(["experiments", "plan", "-f", "good.json"])).toBe(0);
+    expect(t.lines[0]).toContain("status draft -> running"); expect(t.lines[0]).toContain("resolved definition differs at /title"); expect(t.lines[0]).toContain("traffic 100 -> 10");
+    expect(t.calls.some((c) => c.startsWith("PUT") || c.startsWith("PATCH"))).toBe(false);
+    expect(await t.go(["experiments", "apply", "--check", "-f", "bad.json"])).toBe(1); expect(t.lines[1]).toContain("DOES NOT APPLY at /fields/[id=gone]");
+    expect(t.calls.some((c) => c.startsWith("PUT") || c.startsWith("PATCH"))).toBe(false);
+    expect(await t.go(["experiments", "apply", "-f", "good.json"])).toBe(0);
+    expect(t.calls.filter((c) => c.startsWith("PUT") || c.startsWith("PATCH"))).toEqual(["PUT /api/v1/experiments/by-entry/welcome", "PATCH /api/v1/experiments/exp_1"]);
+  });
+});
+
+import { normRamp } from "./run";
+describe("experiments as code: ramp", () => {
+  it("compares a relative ramp in its stored form", () => {
+    expect(normRamp([{ traffic: 50, at: "+2d" }, { traffic: 100, at: 1700000000000 }])).toEqual([{ traffic: 50, afterMs: 172_800_000 }, { traffic: 100, at: 1700000000000 }]);
+  });
 });
