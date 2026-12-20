@@ -1,6 +1,6 @@
 {
   "name": "@formizeflow/cli",
-  "version": "0.4.4",
+  "version": "0.4.5",
   "description": "FormFlow command line: forms, config as code (apply), experiments, exports, API keys and webhook verification.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/formizeflow/formflow-cli.git" },
@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run"
   },
-  "dependencies": { "@formizeflow/sdk": "^0.4.4", "yaml": "^2.9.1" },
+  "dependencies": { "@formizeflow/sdk": "^0.4.5", "yaml": "^2.9.1" },
   "devDependencies": { "@types/node": "^22.10.0", "tsup": "^8.3.0", "typescript": "^5.7.0", "vitest": "^4.1.11" },
   "publishConfig": { "access": "public", "provenance": true }
 }
