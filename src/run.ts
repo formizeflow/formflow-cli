@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.4.8";
+export const VERSION = "0.4.9";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
@@ -98,7 +98,7 @@ export async function run(argv: string[], d: Deps = {}): Promise<number> {
         const doc = readJson(file), definition = doc.definition ?? doc, slug = doc.slug ?? definition.slug;
         if (!slug) throw new Error("The file needs a slug (top-level `slug` with `definition`, or definition.slug)");
         const r = await ff.forms.upsertBySlug(slug, { definition, name: doc.name, publish: doc.publish });
-        show(r, `${r.created ? "created" : r.unchanged ? "unchanged" : "updated"} ${r.form.id} (${slug})${r.published ? ", published" : ""}`); return 0;
+        show(r, `${r.created ? "created" : r.unchanged ? "unchanged" : "updated"} ${r.form!.id} (${slug})${r.published ? ", published" : ""}`); return 0;
       }
       case "forms publish": { const r = await ff.forms.publish(rest[0] ?? "", { force: !!f.force }); show(r, `${r.unchanged ? "unchanged" : "published"} version ${r.version.version}${r.warnings.length ? `, ${r.warnings.length} warnings` : ""}`); return 0; }
 
@@ -239,7 +239,7 @@ async function buildSteps(ff: FormFlowClient, o: Ctx): Promise<Step[]> {
         def = { ...(definition as object), themeId: tid };
       }
       const r = await ff.forms.upsertBySlug(sf.slug, { definition: def as never, name: sf.name, publish: sf.publish, force: sf.force });
-      ids.set(sf.slug, r.form.id);
+      ids.set(sf.slug, r.form!.id);
     } });
   }
   const exps = new Map((await ff.experiments.list()).map((e) => [e.entrySlug, e]));
