@@ -5,7 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { FormFlowClient, NotFoundError, verifyWebhookSignature, type ExperimentInput, type Form } from "@formizeflow/sdk";
 
-export const VERSION = "0.4.13";
+export const VERSION = "0.4.14";
 const DEFAULT_URL = "https://formize.net";
 
 export type Env = Record<string, string | undefined>;
